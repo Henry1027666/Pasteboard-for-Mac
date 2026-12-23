@@ -1,0 +1,71 @@
+[package]
+name = "pasteboard"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A fast, native clipboard history for macOS"
+license = "MIT"
+
+[[bin]]
+name = "pasteboard"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1.8.9"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+libc = "0.2.177"
+objc2 = "0.6.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "bitflags", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core",
+    "NSAccessibility", "NSAlert", "NSAnimation", "NSAnimationContext", "NSApplication", "NSButton", "NSCell", "NSColor", "NSControl",
+    "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage", "NSImageView", "NSMenu", "NSMenuItem",
+    "NSPanel", "NSParagraphStyle", "NSPasteboard", "NSPasteboardItem", "NSResponder",
+    "NSRunningApplication", "NSScreen", "NSScroller", "NSScrollView",
+    "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTableCellView",
+    "NSTableColumn", "NSTableHeaderView", "NSTableView", "NSText", "NSTextField", "NSTextView",
+    "NSTrackingArea", "NSUserInterfaceItemIdentification", "NSView",
+    "NSVisualEffectView", "NSWindow", "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "bitflags", "objc2", "CFArray", "CFBase", "CFCGTypes", "CFData",
+    "CFDictionary", "CFError", "CFNumber", "CFString", "CFURL",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std", "bitflags", "objc2", "CGColor", "CGEvent", "CGEventTypes", "CGImage", "CGRemoteOperation",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "bitflags", "objc2-core-foundation", "NSArray", "NSData",
+    "NSDate", "NSDateFormatter", "NSDictionary", "NSError", "NSGeometry",
+    "NSIndexSet", "NSNotification", "NSObjCRuntime",
+    "NSObject", "NSRunLoop", "NSString", "NSTimer", "NSURL", "NSUserDefaults", "NSValue",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "std", "CAAnimation", "CALayer", "CAMediaTimingFunction", "objc2-core-foundation", "objc2-core-graphics",
+] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = [
+    "std", "objc2", "objc2-core-graphics", "CGImageDestination", "CGImageProperties",
+    "CGImageSource", "ImageIOBase",
+] }
+objc2-service-management = { version = "0.3.2", default-features = false, features = [
+    "std", "objc2", "objc2-foundation", "SMAppService",
+] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+
+[package.metadata.bundle]
+name = "Pasteboard"
+identifier = "com.henry.pasteboard"
+icon = []
+category = "public.app-category.productivity"
+osx_minimum_system_version = "13.0"
