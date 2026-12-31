@@ -4,28 +4,26 @@ use crate::storage::Storage;
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use objc2_quartz_core::{
-    CAMediaTimingFunction, kCACornerCurveContinuous, kCAMediaTimingFunctionEaseInEaseOut,
-    kCAMediaTimingFunctionEaseOut,
+    CAMediaTimingFunction, kCACornerCurveContinuous, kCAMediaTimingFunctionEaseOut,
 };
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 const HISTORY_WIDTH: f64 = 450.0;
 const DETAIL_WIDTH: f64 = 400.0;
-const DETAIL_GAP: f64 = 10.0;
 const WINDOW_HEIGHT: f64 = 800.0;
 const PANEL_RADIUS: f64 = 10.0;
-const DETAIL_RADIUS: f64 = 10.0;
 const TEXT_ROW_HEIGHT: f64 = 24.0;
 const IMAGE_ROW_HEIGHT: f64 = 50.0;
-const LIST_PADDING: f64 = 5.0;
+const LIST_PADDING: f64 = 10.0;
 const ROW_WIDTH: f64 = HISTORY_WIDTH - LIST_PADDING * 2.0;
 const PREVIEW_TEXT_BYTES: usize = 262_144;
 const DETAIL_PADDING: f64 = 18.0;
@@ -136,12 +134,6 @@ define_class!(
             true
         }
 
-        #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _event: &NSEvent) {
-            let row = self.ivars().row.get() as usize;
-            DispatchQueue::main().exec_async(move || app::highlight_filtered_row(row));
-        }
-
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let _: () = unsafe { msg_send![super(self), mouseDown: event] };
@@ -209,19 +201,6 @@ impl RowView {
         this.ivars().shortcut.replace(Some(shortcut));
         this.ivars().image.replace(Some(image));
 
-        let options = NSTrackingAreaOptions::MouseEnteredAndExited
-            | NSTrackingAreaOptions::ActiveAlways
-            | NSTrackingAreaOptions::InVisibleRect;
-        let tracking = unsafe {
-            NSTrackingArea::initWithRect_options_owner_userInfo(
-                NSTrackingArea::alloc(),
-                this.bounds(),
-                options,
-                Some(this.as_ref()),
-                None,
-            )
-        };
-        this.addTrackingArea(&tracking);
         this
     }
 
@@ -399,9 +378,13 @@ pub fn install_outside_monitor() -> Option<Retained<AnyObject>> {
     )
 }
 
-pub fn install_key_monitor() -> Option<Retained<AnyObject>> {
+pub fn install_event_monitor() -> Option<Retained<AnyObject>> {
     let block = RcBlock::new(|event: NonNull<NSEvent>| {
         let event = unsafe { event.as_ref() };
+        if event.r#type() == NSEventType::MouseMoved {
+            app::handle_mouse_moved(event);
+            return event as *const NSEvent as *mut NSEvent;
+        }
         if event.r#type() == NSEventType::FlagsChanged {
             app::handle_flags_changed(event);
             return event as *const NSEvent as *mut NSEvent;
@@ -414,7 +397,7 @@ pub fn install_key_monitor() -> Option<Retained<AnyObject>> {
     });
     unsafe {
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-            NSEventMask::KeyDown | NSEventMask::FlagsChanged,
+            NSEventMask::KeyDown | NSEventMask::FlagsChanged | NSEventMask::MouseMoved,
             &block,
         )
     }
@@ -429,9 +412,20 @@ pub struct MainWindow {
     recording: Cell<bool>,
     scroll: Retained<NSScrollView>,
     host: Retained<NSView>,
-    list_glass: Retained<NSView>,
-    detail_glass: Retained<NSView>,
+    list_root: Retained<NSView>,
+    backdrop: Retained<NSView>,
+    divider: Retained<NSView>,
     preview_left: Cell<bool>,
+    anchor_x: Cell<f64>,
+    animation_generation: Rc<Cell<u64>>,
+}
+
+struct ViewFrames {
+    host: NSRect,
+    backdrop: NSRect,
+    list: NSRect,
+    detail: NSRect,
+    divider: NSRect,
 }
 
 impl MainWindow {
@@ -472,6 +466,8 @@ impl MainWindow {
         scroll.setHasHorizontalScroller(false);
         scroll.setAutohidesScrollers(true);
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        scroll.setAutomaticallyAdjustsContentInsets(false);
+        scroll.setContentInsets(list_content_insets());
 
         let table = HistoryTableView::create(
             mtm,
@@ -479,7 +475,7 @@ impl MainWindow {
         );
         table.setBackgroundColor(&NSColor::clearColor());
         table.setHeaderView(None);
-        table.setStyle(NSTableViewStyle::FullWidth);
+        table.setStyle(NSTableViewStyle::Plain);
         table.setRowHeight(TEXT_ROW_HEIGHT);
         table.setIntercellSpacing(NSSize::new(0.0, 0.0));
         table.setSelectionHighlightStyle(NSTableViewSelectionHighlightStyle::None);
@@ -502,7 +498,12 @@ impl MainWindow {
 
         let status_hint_box = NSView::initWithFrame(
             NSView::alloc(mtm),
-            rect(70.0, LIST_PADDING + 6.0, 300.0, 28.0),
+            rect(
+                (HISTORY_WIDTH - 300.0) / 2.0,
+                LIST_PADDING + 6.0,
+                300.0,
+                28.0,
+            ),
         );
         status_hint_box.setWantsLayer(true);
         if let Some(layer) = status_hint_box.layer() {
@@ -519,35 +520,35 @@ impl MainWindow {
         list_root.addSubview(&status_hint_box);
 
         let detail = DetailPane::new(mtm, delegate);
-        let host = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            rect(0.0, 0.0, HISTORY_WIDTH, initial_height),
-        );
+        detail.root.setHidden(true);
+        let host = content_view(mtm, rect(0.0, 0.0, HISTORY_WIDTH, initial_height));
         host.setWantsLayer(true);
         if let Some(layer) = host.layer() {
             layer.setBackgroundColor(Some(&NSColor::clearColor().CGColor()));
         }
-        let list_glass = make_glass_backdrop(
+        let divider = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            rect(HISTORY_WIDTH, 0.0, 1.0, initial_height),
+        );
+        divider.setWantsLayer(true);
+        if let Some(layer) = divider.layer() {
+            layer.setBackgroundColor(Some(
+                &NSColor::separatorColor()
+                    .colorWithAlphaComponent(0.65)
+                    .CGColor(),
+            ));
+        }
+        divider.setHidden(true);
+        host.addSubview(&list_root);
+        host.addSubview(&detail.root);
+        host.addSubview(&divider);
+        let backdrop = make_menu_backdrop(
             mtm,
             rect(0.0, 0.0, HISTORY_WIDTH, initial_height),
             PANEL_RADIUS,
-            &list_root,
+            &host,
         );
-        let detail_glass = make_glass_backdrop(
-            mtm,
-            rect(
-                HISTORY_WIDTH + DETAIL_GAP,
-                0.0,
-                DETAIL_WIDTH,
-                initial_height,
-            ),
-            DETAIL_RADIUS,
-            &detail.root,
-        );
-        detail_glass.setHidden(true);
-        host.addSubview(&detail_glass);
-        host.addSubview(&list_glass);
-        panel.setContentView(Some(&host));
+        panel.setContentView(Some(&backdrop));
 
         Self {
             panel,
@@ -558,9 +559,12 @@ impl MainWindow {
             recording: Cell::new(false),
             scroll,
             host,
-            list_glass,
-            detail_glass,
+            list_root,
+            backdrop,
+            divider,
             preview_left: Cell::new(false),
+            anchor_x: Cell::new(0.0),
+            animation_generation: Rc::new(Cell::new(0)),
         }
     }
 
@@ -589,23 +593,27 @@ impl MainWindow {
     }
 
     pub fn show(&self, mtm: MainThreadMarker, status_frame: Option<NSRect>) {
-        self.detail_glass.setHidden(true);
+        self.animation_generation
+            .set(self.animation_generation.get().wrapping_add(1));
+        self.detail.root.setHidden(true);
+        self.detail.root.setAlphaValue(0.0);
+        self.divider.setHidden(true);
+        self.divider.setAlphaValue(0.0);
         self.detail.clear();
         self.preview_left.set(false);
         self.layout_views(HISTORY_WIDTH, self.panel.frame().size.height);
         let mouse = NSEvent::mouseLocation();
-        let target = status_frame.map(|frame| frame.origin).unwrap_or(mouse);
+        let target = status_frame
+            .map(|frame| NSPoint::new(frame.origin.x + frame.size.width / 2.0, frame.origin.y))
+            .unwrap_or(mouse);
+        self.anchor_x.set(target.x);
         let size = NSSize::new(HISTORY_WIDTH, WINDOW_HEIGHT);
         let screen = NSScreen::screens(mtm)
             .iter()
             .find(|screen| NSPointInRect(target, screen.frame()))
             .or_else(|| NSScreen::mainScreen(mtm));
         if let Some(screen) = screen {
-            let visible = screen.visibleFrame();
-            let origin = status_frame
-                .map(|frame| NSPoint::new(frame.origin.x, frame.origin.y - size.height))
-                .unwrap_or_else(|| NSPoint::new(mouse.x, mouse.y - size.height));
-            let origin = clamp_origin(origin, size, visible);
+            let origin = popup_origin(target, size, screen.visibleFrame());
             self.panel
                 .setFrame_display(rect(origin.x, origin.y, size.width, size.height), false);
         }
@@ -617,8 +625,13 @@ impl MainWindow {
     }
 
     pub fn hide(&self) {
+        self.animation_generation
+            .set(self.animation_generation.get().wrapping_add(1));
         self.panel.orderOut(None);
-        self.detail_glass.setHidden(true);
+        self.detail.root.setHidden(true);
+        self.detail.root.setAlphaValue(0.0);
+        self.divider.setHidden(true);
+        self.divider.setAlphaValue(0.0);
         self.detail.clear();
         self.preview_left.set(false);
         self.layout_views(HISTORY_WIDTH, self.panel.frame().size.height);
@@ -628,74 +641,154 @@ impl MainWindow {
         self.detail.set_content(entry, storage);
     }
 
+    pub fn set_detail_preview(&self, bytes: &[u8]) {
+        self.detail.set_preview_bytes(bytes);
+    }
+
+    pub fn detail_preview_pixel_size(&self) -> i32 {
+        let size = self.detail.preview_image.frame().size;
+        let points = size.width.max(size.height);
+        ((points * self.panel.backingScaleFactor()).ceil() as i32).clamp(256, 1600)
+    }
+
     pub fn set_preview_visible(&self, visible: bool) {
+        if visible == !self.detail.root.isHidden() {
+            return;
+        }
+        let generation = self.animation_generation.get().wrapping_add(1);
+        self.animation_generation.set(generation);
         let old_frame = self.panel.frame();
-        let list_screen_x = old_frame.origin.x + self.list_glass.frame().origin.x;
+        let list_screen_x = old_frame.origin.x + self.list_root.frame().origin.x;
         let height = old_frame.size.height;
-        let preview_left = if visible {
-            let screen = self
-                .panel
-                .screen()
-                .or_else(|| MainThreadMarker::new().and_then(NSScreen::mainScreen));
-            screen.is_some_and(|screen| {
-                let visible_frame = screen.visibleFrame();
-                old_frame.origin.x + HISTORY_WIDTH + DETAIL_GAP + DETAIL_WIDTH
-                    > visible_frame.origin.x + visible_frame.size.width
-                    && list_screen_x - DETAIL_GAP - DETAIL_WIDTH >= visible_frame.origin.x
-            })
-        } else {
-            false
-        };
+        let screen = self
+            .panel
+            .screen()
+            .or_else(|| MainThreadMarker::new().and_then(NSScreen::mainScreen));
+        let visible_frame = screen.map(|screen| screen.visibleFrame());
+        let preview_left = visible
+            && visible_frame.is_some_and(|frame| {
+                old_frame.origin.x + HISTORY_WIDTH + DETAIL_WIDTH
+                    > frame.origin.x + frame.size.width
+                    && list_screen_x - DETAIL_WIDTH >= frame.origin.x
+            });
         self.preview_left.set(preview_left);
         let width = if visible {
-            HISTORY_WIDTH + DETAIL_GAP + DETAIL_WIDTH
+            HISTORY_WIDTH + DETAIL_WIDTH
         } else {
             HISTORY_WIDTH
         };
-        let list_x = if visible && preview_left {
-            DETAIL_WIDTH + DETAIL_GAP
-        } else {
-            0.0
-        };
-        let origin_x = list_screen_x - list_x;
-        let frame = rect(origin_x, old_frame.origin.y, width, height);
-        if motion_enabled() {
-            NSAnimationContext::beginGrouping();
-            let context = NSAnimationContext::currentContext();
-            context.setDuration(0.25);
-            context.setTimingFunction(Some(&timing_function(unsafe {
-                kCAMediaTimingFunctionEaseInEaseOut
-            })));
-            self.panel.animator().setFrame_display(frame, true);
-            NSAnimationContext::endGrouping();
-        } else {
-            self.panel.setFrame_display(frame, false);
+        let size = NSSize::new(width, height);
+        let origin = visible_frame.map_or_else(
+            || {
+                NSPoint::new(
+                    old_frame.origin.x + (old_frame.size.width - width) / 2.0,
+                    old_frame.origin.y,
+                )
+            },
+            |frame| {
+                clamp_origin(
+                    NSPoint::new(self.anchor_x.get() - width / 2.0, old_frame.origin.y),
+                    size,
+                    frame,
+                )
+            },
+        );
+        let frame = rect(origin.x, origin.y, width, height);
+        if visible {
+            self.detail.root.setHidden(false);
+            self.detail.root.setAlphaValue(0.0);
+            self.divider.setHidden(false);
+            self.divider.setAlphaValue(0.0);
         }
-        self.detail_glass.setHidden(!visible);
-        self.layout_views(width, height);
+        if !motion_enabled() {
+            self.panel.setFrame_display(frame, false);
+            self.layout_views(width, height);
+            self.detail.root.setAlphaValue(1.0);
+            self.detail.root.setHidden(!visible);
+            self.divider.setAlphaValue(1.0);
+            self.divider.setHidden(!visible);
+            if !visible {
+                self.detail.clear();
+            }
+            return;
+        }
+
+        NSAnimationContext::beginGrouping();
+        let context = NSAnimationContext::currentContext();
+        context.setDuration(0.28);
+        context.setAllowsImplicitAnimation(true);
+        context.setTimingFunction(Some(&timing_function(unsafe {
+            kCAMediaTimingFunctionEaseOut
+        })));
+        self.panel.animator().setFrame_display(frame, true);
+        self.layout_views_animated(width, height);
+        self.detail
+            .root
+            .animator()
+            .setAlphaValue(if visible { 1.0 } else { 0.0 });
+        self.divider
+            .animator()
+            .setAlphaValue(if visible { 1.0 } else { 0.0 });
+        let detail_root = self.detail.root.clone();
+        let divider = self.divider.clone();
+        let animation_generation = self.animation_generation.clone();
+        let completion = RcBlock::new(move || {
+            if !visible && animation_generation.get() == generation {
+                detail_root.setHidden(true);
+                divider.setHidden(true);
+            }
+        });
+        context.setCompletionHandler(Some(&completion));
+        NSAnimationContext::endGrouping();
         if !visible {
             self.detail.clear();
         }
     }
 
     fn layout_views(&self, width: f64, height: f64) {
+        let frames = self.view_frames(width, height);
+        self.host.setFrame(frames.host);
+        self.backdrop.setFrame(frames.backdrop);
+        self.list_root.setFrame(frames.list);
+        self.detail.root.setFrame(frames.detail);
+        self.divider.setFrame(frames.divider);
+        self.scroll.setFrame(list_scroll_frame(height));
+    }
+
+    fn layout_views_animated(&self, width: f64, height: f64) {
+        let frames = self.view_frames(width, height);
+        self.host.animator().setFrame(frames.host);
+        self.backdrop.animator().setFrame(frames.backdrop);
+        self.list_root.animator().setFrame(frames.list);
+        self.detail.root.animator().setFrame(frames.detail);
+        self.divider.animator().setFrame(frames.divider);
+        self.scroll.animator().setFrame(list_scroll_frame(height));
+    }
+
+    fn view_frames(&self, width: f64, height: f64) -> ViewFrames {
         let preview_visible = width > HISTORY_WIDTH;
         let list_x = if preview_visible && self.preview_left.get() {
-            DETAIL_WIDTH + DETAIL_GAP
+            DETAIL_WIDTH
         } else {
             0.0
         };
         let detail_x = if preview_visible && self.preview_left.get() {
             0.0
         } else {
-            HISTORY_WIDTH + DETAIL_GAP
+            HISTORY_WIDTH
         };
-        self.host.setFrame(rect(0.0, 0.0, width, height));
-        self.list_glass
-            .setFrame(rect(list_x, 0.0, HISTORY_WIDTH, height));
-        self.detail_glass
-            .setFrame(rect(detail_x, 0.0, DETAIL_WIDTH, height));
-        self.scroll.setFrame(list_scroll_frame(height));
+        let divider_x = if preview_visible && self.preview_left.get() {
+            DETAIL_WIDTH
+        } else {
+            HISTORY_WIDTH
+        };
+        ViewFrames {
+            host: rect(0.0, 0.0, width, height),
+            backdrop: rect(0.0, 0.0, width, height),
+            list: rect(list_x, 0.0, HISTORY_WIDTH, height),
+            detail: rect(detail_x, 0.0, DETAIL_WIDTH, height),
+            divider: rect(divider_x, 0.0, 1.0, height),
+        }
     }
 
     pub fn update_modifier_flags(&self, _modifiers: u8) {
@@ -749,13 +842,17 @@ fn apply_update(views: &UpdateViews, state: WindowState) {
     }
 }
 
-fn list_scroll_frame(_height: f64) -> NSRect {
-    rect(
-        LIST_PADDING,
-        LIST_PADDING,
-        ROW_WIDTH,
-        WINDOW_HEIGHT - LIST_PADDING * 2.0,
-    )
+fn list_content_insets() -> NSEdgeInsets {
+    NSEdgeInsets {
+        top: LIST_PADDING,
+        left: LIST_PADDING,
+        bottom: LIST_PADDING,
+        right: LIST_PADDING,
+    }
+}
+
+fn list_scroll_frame(height: f64) -> NSRect {
+    rect(0.0, 0.0, HISTORY_WIDTH, height)
 }
 
 struct DetailPane {
@@ -1018,6 +1115,17 @@ impl DetailPane {
         self.layout(show_size, show_file_size, icon.is_some());
     }
 
+    fn set_preview_bytes(&self, bytes: &[u8]) {
+        let data = NSData::with_bytes(bytes);
+        let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+            return;
+        };
+        self.preview_image.setImage(Some(&image));
+        self.preview_image.setContentTintColor(None);
+        self.preview_image.setHidden(false);
+        self.preview_scroll.setHidden(true);
+    }
+
     fn layout(&self, show_size: bool, show_file_size: bool, has_app_icon: bool) {
         let height = self.root.bounds().size.height;
         let preview_width = DETAIL_WIDTH - DETAIL_PADDING * 2.0;
@@ -1168,7 +1276,7 @@ fn format_datetime(timestamp_ms: u64) -> String {
     )
 }
 
-fn make_glass_backdrop(
+fn make_menu_backdrop(
     mtm: MainThreadMarker,
     frame: NSRect,
     radius: f64,
@@ -1176,27 +1284,9 @@ fn make_glass_backdrop(
 ) -> Retained<NSView> {
     let reduce_transparency =
         NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
-    if !reduce_transparency && let Some(class) = AnyClass::get(c"NSGlassEffectView") {
-        let view: Retained<NSView> = unsafe {
-            let allocated: *mut AnyObject = msg_send![class, alloc];
-            let view: *mut NSView = msg_send![allocated, initWithFrame: frame];
-            Retained::from_raw(view).expect("NSGlassEffectView 初始化失败")
-        };
-        content.setFrame(rect(0.0, 0.0, frame.size.width, frame.size.height));
-        content.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
-        unsafe {
-            let _: () = msg_send![&*view, setStyle: 0isize];
-            let _: () = msg_send![&*view, setCornerRadius: radius];
-            let _: () = msg_send![&*view, setContentView: Some(content)];
-        }
-        return view;
-    }
     if !reduce_transparency {
         let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
-        effect.setMaterial(NSVisualEffectMaterial::Popover);
+        effect.setMaterial(NSVisualEffectMaterial::Menu);
         effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         effect.setState(NSVisualEffectState::Active);
         effect.setWantsLayer(true);
@@ -1204,10 +1294,10 @@ fn make_glass_backdrop(
             layer.setCornerRadius(radius);
             layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
             layer.setMasksToBounds(true);
-            layer.setBorderWidth(1.0);
+            layer.setBorderWidth(0.5);
             layer.setBorderColor(Some(
                 &NSColor::separatorColor()
-                    .colorWithAlphaComponent(0.35)
+                    .colorWithAlphaComponent(0.25)
                     .CGColor(),
             ));
         }
@@ -1312,6 +1402,14 @@ fn preview_text(entry: &Entry, storage: &Storage) -> String {
     entry.title.clone()
 }
 
+fn popup_origin(anchor: NSPoint, size: NSSize, visible: NSRect) -> NSPoint {
+    clamp_origin(
+        NSPoint::new(anchor.x - size.width / 2.0, anchor.y - size.height),
+        size,
+        visible,
+    )
+}
+
 fn clamp_origin(origin: NSPoint, size: NSSize, visible: NSRect) -> NSPoint {
     let min_x = visible.origin.x;
     let max_x = (visible.origin.x + visible.size.width - size.width).max(min_x);
@@ -1329,25 +1427,32 @@ mod tests {
     }
 
     #[test]
-    fn maccy_pointer_anchor_is_top_left_and_clamped() {
+    fn popup_is_centered_below_its_anchor_and_clamped() {
         let size = NSSize::new(HISTORY_WIDTH, 300.0);
         assert_eq!(
-            clamp_origin(NSPoint::new(756.0, 600.0), size, screen()),
-            NSPoint::new(756.0, 600.0)
+            popup_origin(NSPoint::new(756.0, 900.0), size, screen()),
+            NSPoint::new(531.0, 600.0)
         );
         assert_eq!(
-            clamp_origin(NSPoint::new(1490.0, 100.0), size, screen()),
-            NSPoint::new(1062.0, 100.0)
+            popup_origin(NSPoint::new(1490.0, 900.0), size, screen()),
+            NSPoint::new(1062.0, 600.0)
+        );
+        let expanded = NSSize::new(HISTORY_WIDTH + DETAIL_WIDTH, 300.0);
+        assert_eq!(
+            popup_origin(NSPoint::new(756.0, 900.0), expanded, screen()),
+            NSPoint::new(331.0, 600.0)
         );
     }
 
     #[test]
-    fn popup_height_and_list_frame_stay_fixed() {
+    fn popup_height_stays_fixed_and_list_padding_is_equal() {
         assert_eq!(WINDOW_HEIGHT, 800.0);
-        assert_eq!(list_scroll_frame(0.0), list_scroll_frame(WINDOW_HEIGHT));
-        assert_eq!(
-            list_scroll_frame(WINDOW_HEIGHT).size.height,
-            WINDOW_HEIGHT - LIST_PADDING * 2.0
-        );
+        let frame = list_scroll_frame(WINDOW_HEIGHT);
+        assert_eq!(frame, rect(0.0, 0.0, HISTORY_WIDTH, WINDOW_HEIGHT));
+        let insets = list_content_insets();
+        assert_eq!(insets.top, LIST_PADDING);
+        assert_eq!(insets.left, LIST_PADDING);
+        assert_eq!(insets.bottom, LIST_PADDING);
+        assert_eq!(insets.right, LIST_PADDING);
     }
 }

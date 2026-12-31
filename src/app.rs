@@ -1,15 +1,16 @@
 use crate::clipboard::Clipboard;
 use crate::history::History;
 use crate::hotkey::{CMD_KEY, CONTROL_KEY, Hotkey, OPTION_KEY, SHIFT_KEY, display_shortcut};
+use crate::imaging::make_detail_preview;
 use crate::model::{EntryKind, PrepareResult, now_millis};
 use crate::storage::Storage;
-use crate::ui::{MainWindow, RowDisplay, RowView, install_key_monitor, install_outside_monitor};
+use crate::ui::{MainWindow, RowDisplay, RowView, install_event_monitor, install_outside_monitor};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::*;
-use objc2_core_foundation::CGFloat;
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CGFloat, kCFBooleanTrue};
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
 use objc2_foundation::*;
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
@@ -17,7 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const DEFAULT_KEY_CODE: u32 = 8;
+const DEFAULT_KEY_CODE: u32 = 9;
 const DEFAULT_MODIFIERS: u32 = CMD_KEY | SHIFT_KEY;
 const PREVIEW_DELAY: Duration = Duration::from_millis(1500);
 
@@ -51,30 +52,28 @@ pub struct App {
     clipboard: Clipboard,
     hotkey: Hotkey,
     poll_timer: Option<Retained<NSTimer>>,
-    _key_monitor: Option<Retained<AnyObject>>,
+    _event_monitor: Option<Retained<AnyObject>>,
     _outside_monitor: Option<Retained<AnyObject>>,
     status_item: Retained<NSStatusItem>,
     settings_menu: Retained<NSMenu>,
     pause_item: Retained<NSMenuItem>,
-    auto_paste_item: Retained<NSMenuItem>,
     plain_paste_item: Retained<NSMenuItem>,
     login_item: Retained<NSMenuItem>,
     shortcut_item: Retained<NSMenuItem>,
     paused: bool,
     ignore_next: bool,
-    auto_paste: bool,
     remove_formatting: bool,
     recording_hotkey: bool,
     key_code: u32,
     modifiers: u32,
     preview_generation: u64,
+    detail_image_generation: u64,
     preview_visible: bool,
     hotkey_cycle: bool,
     hotkey_repeated: bool,
     hotkey_last_event: Instant,
     preferences: Option<Retained<NSPanel>>,
     preference_pause: Option<Retained<NSButton>>,
-    preference_auto_paste: Option<Retained<NSButton>>,
     preference_plain: Option<Retained<NSButton>>,
     preference_login: Option<Retained<NSButton>>,
     preference_shortcut: Option<Retained<NSButton>>,
@@ -152,11 +151,6 @@ define_class!(
         #[unsafe(method(togglePause:))]
         fn toggle_pause(&self, _sender: Option<&AnyObject>) {
             with_app(App::toggle_pause);
-        }
-
-        #[unsafe(method(toggleAutoPaste:))]
-        fn toggle_auto_paste(&self, _sender: Option<&AnyObject>) {
-            with_app(App::toggle_auto_paste);
         }
 
         #[unsafe(method(togglePlainPaste:))]
@@ -311,7 +305,6 @@ fn initialize(delegate: &AppDelegate) {
     let filtered = (0..history.entries().len()).collect();
     let highlighted_id = history.entries().first().map(|entry| entry.id.clone());
     let defaults = NSUserDefaults::standardUserDefaults();
-    let auto_paste = defaults.boolForKey(&NSString::from_str("autoPaste"));
     let remove_formatting = defaults.boolForKey(&NSString::from_str("removeFormatting"));
     let saved_key = defaults.integerForKey(&NSString::from_str("hotkeyKeyCode")) as u32;
     let saved_modifiers = defaults.integerForKey(&NSString::from_str("hotkeyModifiers")) as u32;
@@ -348,30 +341,28 @@ fn initialize(delegate: &AppDelegate) {
         clipboard: Clipboard::new(),
         hotkey,
         poll_timer: None,
-        _key_monitor: install_key_monitor(),
+        _event_monitor: install_event_monitor(),
         _outside_monitor: install_outside_monitor(),
         status_item: controls.status,
         settings_menu: controls.menu,
         pause_item: controls.pause,
-        auto_paste_item: controls.auto_paste,
         plain_paste_item: controls.plain_paste,
         login_item: controls.login,
         shortcut_item: controls.shortcut,
         paused: false,
         ignore_next: false,
-        auto_paste,
         remove_formatting,
         recording_hotkey: false,
         key_code,
         modifiers,
         preview_generation: 0,
+        detail_image_generation: 0,
         preview_visible: false,
         hotkey_cycle: false,
         hotkey_repeated: false,
         hotkey_last_event: Instant::now(),
         preferences: None,
         preference_pause: None,
-        preference_auto_paste: None,
         preference_plain: None,
         preference_login: None,
         preference_shortcut: None,
@@ -447,6 +438,7 @@ impl App {
 
     fn hide(&mut self) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.detail_image_generation = self.detail_image_generation.wrapping_add(1);
         self.preview_visible = false;
         self.hotkey_cycle = false;
         self.hotkey_repeated = false;
@@ -606,18 +598,6 @@ impl App {
         self.refresh_menu_state();
     }
 
-    fn toggle_auto_paste(&mut self) {
-        if !self.auto_paste && !is_process_trusted() {
-            show_error("自动粘贴需要辅助功能权限。请在系统设置中允许 Pasteboard，然后再次开启。");
-            open_accessibility_settings();
-            return;
-        }
-        self.auto_paste = !self.auto_paste;
-        NSUserDefaults::standardUserDefaults()
-            .setBool_forKey(self.auto_paste, &NSString::from_str("autoPaste"));
-        self.refresh_menu_state();
-    }
-
     fn toggle_remove_formatting(&mut self) {
         self.remove_formatting = !self.remove_formatting;
         NSUserDefaults::standardUserDefaults().setBool_forKey(
@@ -655,7 +635,6 @@ impl App {
             } else {
                 "暂停记录"
             }));
-        self.auto_paste_item.setState(bool_state(self.auto_paste));
         self.plain_paste_item
             .setState(bool_state(self.remove_formatting));
         let enabled =
@@ -663,9 +642,6 @@ impl App {
         self.login_item.setState(bool_state(enabled));
         if let Some(button) = &self.preference_pause {
             button.setState(bool_state(self.paused));
-        }
-        if let Some(button) = &self.preference_auto_paste {
-            button.setState(bool_state(self.auto_paste));
         }
         if let Some(button) = &self.preference_plain {
             button.setState(bool_state(self.remove_formatting));
@@ -678,11 +654,12 @@ impl App {
     }
 
     fn begin_hotkey_recording(&mut self) {
+        self.open_preferences();
         self.recording_hotkey = true;
         self.shortcut_item
             .setTitle(&NSString::from_str("按下新快捷键，Esc 取消"));
         self.window.set_recording_shortcut(true);
-        self.show();
+        self.update_shortcut_title();
     }
 
     fn finish_hotkey_recording(&mut self) {
@@ -699,7 +676,12 @@ impl App {
         );
         self.shortcut_item.setTitle(&NSString::from_str(&title));
         if let Some(button) = &self.preference_shortcut {
-            button.setTitle(&NSString::from_str(&title));
+            let button_title = if self.recording_hotkey {
+                "请按下新快捷键…".to_owned()
+            } else {
+                display_shortcut(self.key_code, self.modifiers)
+            };
+            button.setTitle(&NSString::from_str(&button_title));
         }
     }
 
@@ -733,15 +715,41 @@ impl App {
         );
     }
 
-    fn update_detail(&self) {
+    fn update_detail(&mut self) {
         if !self.window.is_visible() || !self.preview_visible {
             return;
         }
+        self.detail_image_generation = self.detail_image_generation.wrapping_add(1);
+        let generation = self.detail_image_generation;
         let entry = self
             .highlighted_id
             .as_ref()
-            .and_then(|id| self.history.entries().iter().find(|entry| &entry.id == id));
-        self.window.set_detail(entry, &self.storage);
+            .and_then(|id| self.history.entries().iter().find(|entry| &entry.id == id))
+            .cloned();
+        self.window.set_detail(entry.as_ref(), &self.storage);
+        let Some(entry) = entry else {
+            return;
+        };
+        let Some(path) = self.storage.image_path(&entry) else {
+            return;
+        };
+        let entry_id = entry.id.clone();
+        let maximum_pixel_size = self.window.detail_preview_pixel_size();
+        worker_queue().exec_async(move || {
+            let Some(preview) = make_detail_preview(&path, maximum_pixel_size) else {
+                return;
+            };
+            DispatchQueue::main().exec_async(move || {
+                with_app(|app| {
+                    if app.detail_image_generation == generation
+                        && app.preview_visible
+                        && app.highlighted_id.as_deref() == Some(entry_id.as_str())
+                    {
+                        app.window.set_detail_preview(&preview.png);
+                    }
+                });
+            });
+        });
     }
 
     fn toggle_preview(&mut self) {
@@ -783,13 +791,14 @@ impl App {
         if self.preferences.is_none() {
             let window = NSPanel::initWithContentRect_styleMask_backing_defer(
                 NSPanel::alloc(mtm),
-                NSRect::new(NSPoint::ZERO, NSSize::new(430.0, 286.0)),
+                NSRect::new(NSPoint::ZERO, NSSize::new(430.0, 248.0)),
                 NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
                 NSBackingStoreType::Buffered,
                 false,
             );
             unsafe { window.setReleasedWhenClosed(false) };
             window.setTitle(&NSString::from_str("Pasteboard 设置"));
+            window.setHidesOnDeactivate(false);
             window.setLevel(NSFloatingWindowLevel);
             window.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -801,16 +810,8 @@ impl App {
                 mtm,
                 &content,
                 "暂停记录",
-                226.0,
-                sel!(togglePause:),
-                &delegate,
-            ));
-            self.preference_auto_paste = Some(preference_checkbox(
-                mtm,
-                &content,
-                "选择后自动粘贴",
                 188.0,
-                sel!(toggleAutoPaste:),
+                sel!(togglePause:),
                 &delegate,
             ));
             self.preference_plain = Some(preference_checkbox(
@@ -829,10 +830,19 @@ impl App {
                 sel!(toggleLoginItem:),
                 &delegate,
             ));
+            preference_label(
+                mtm,
+                &content,
+                "全局快捷键",
+                NSRect::new(NSPoint::new(28.0, 59.0), NSSize::new(140.0, 22.0)),
+            );
             let shortcut = NSButton::initWithFrame(
                 NSButton::alloc(mtm),
-                NSRect::new(NSPoint::new(28.0, 55.0), NSSize::new(180.0, 30.0)),
+                NSRect::new(NSPoint::new(240.0, 55.0), NSSize::new(162.0, 30.0)),
             );
+            shortcut.setToolTip(Some(&NSString::from_str(
+                "点击后按下新的全局快捷键，Esc 取消",
+            )));
             unsafe {
                 shortcut.setTarget(Some(delegate.as_ref()));
                 shortcut.setAction(Some(sel!(recordHotkey:)));
@@ -851,22 +861,19 @@ impl App {
     }
 }
 
+#[allow(deprecated)]
 fn show_status_menu() {
-    let Some((menu, button)) = with_app_value(|app| {
-        let button = app
-            .status_item
-            .button(MainThreadMarker::new().expect("主线程"));
-        (app.settings_menu.clone(), button)
-    }) else {
+    with_app(|app| {
+        if app.window.panel.isVisible() {
+            app.hide();
+        }
+    });
+    let Some((status_item, menu)) =
+        with_app_value(|app| (app.status_item.clone(), app.settings_menu.clone()))
+    else {
         return;
     };
-    if let Some(button) = button {
-        menu.popUpMenuPositioningItem_atLocation_inView(
-            None,
-            NSPoint::new(0.0, -6.0),
-            Some(&button),
-        );
-    }
+    status_item.popUpStatusItemMenu(&menu);
 }
 
 pub fn show_context_menu() {
@@ -894,6 +901,18 @@ fn bool_state(value: bool) -> NSControlStateValue {
     } else {
         NSControlStateValueOff
     }
+}
+
+fn preference_label(mtm: MainThreadMarker, content: &NSView, title: &str, frame: NSRect) {
+    let label = NSTextField::initWithFrame(NSTextField::alloc(mtm), frame);
+    label.setStringValue(&NSString::from_str(title));
+    label.setBezeled(false);
+    label.setDrawsBackground(false);
+    label.setEditable(false);
+    label.setSelectable(false);
+    label.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+    label.setTextColor(Some(&NSColor::labelColor()));
+    content.addSubview(&label);
 }
 
 fn preference_checkbox(
@@ -1041,7 +1060,7 @@ pub fn activate_filtered_row(row: usize, modifiers: u8) {
             .entries()
             .get(app.filtered.get(row).copied()?)?
             .clone();
-        let action = item_action(modifiers, app.auto_paste, app.remove_formatting);
+        let action = item_action(modifiers, app.remove_formatting);
         if action == ItemAction::Unknown {
             return None;
         }
@@ -1077,21 +1096,15 @@ pub fn activate_filtered_row(row: usize, modifiers: u8) {
     }
 }
 
-fn item_action(modifiers: u8, paste_default: bool, plain_default: bool) -> ItemAction {
+fn item_action(modifiers: u8, plain_default: bool) -> ItemAction {
     match modifiers & (MOD_COMMAND | MOD_OPTION | MOD_SHIFT) {
-        0 if paste_default && plain_default => ItemAction::PastePlain,
-        0 if paste_default => ItemAction::Paste,
-        0 => ItemAction::Copy,
-        MOD_COMMAND if paste_default && plain_default => ItemAction::PastePlain,
-        MOD_COMMAND if paste_default => ItemAction::Paste,
-        MOD_COMMAND => ItemAction::Copy,
-        MOD_OPTION if paste_default => ItemAction::Copy,
-        MOD_OPTION if plain_default => ItemAction::PastePlain,
-        MOD_OPTION => ItemAction::Paste,
-        x if x == MOD_OPTION | MOD_SHIFT && !paste_default && plain_default => ItemAction::Paste,
-        x if x == MOD_OPTION | MOD_SHIFT && !paste_default => ItemAction::PastePlain,
-        x if x == MOD_COMMAND | MOD_SHIFT && paste_default && plain_default => ItemAction::Paste,
-        x if x == MOD_COMMAND | MOD_SHIFT && paste_default => ItemAction::PastePlain,
+        0 | MOD_COMMAND if plain_default => ItemAction::PastePlain,
+        0 | MOD_COMMAND => ItemAction::Paste,
+        MOD_OPTION => ItemAction::Copy,
+        x if x == MOD_OPTION | MOD_SHIFT && plain_default => ItemAction::Paste,
+        x if x == MOD_OPTION | MOD_SHIFT => ItemAction::PastePlain,
+        x if x == MOD_COMMAND | MOD_SHIFT && plain_default => ItemAction::Paste,
+        x if x == MOD_COMMAND | MOD_SHIFT => ItemAction::PastePlain,
         _ => ItemAction::Unknown,
     }
 }
@@ -1149,6 +1162,28 @@ pub fn handle_outside_mouse_down() {
             app.hide();
         }
     });
+}
+
+pub fn handle_mouse_moved(event: &NSEvent) {
+    let row = with_app_value(|app| {
+        if !app.window.panel.isVisible()
+            || event
+                .window(MainThreadMarker::new().expect("主线程"))
+                .is_none_or(|window| !std::ptr::eq(&*window, &**app.window.panel))
+        {
+            return None;
+        }
+        let point = app
+            .window
+            .table
+            .convertPoint_fromView(event.locationInWindow(), None);
+        let row = app.window.table.rowAtPoint(point);
+        (row >= 0).then_some(row as usize)
+    })
+    .flatten();
+    if let Some(row) = row {
+        highlight_filtered_row(row);
+    }
 }
 
 pub fn modifier_bits(event: &NSEvent) -> u8 {
@@ -1230,7 +1265,6 @@ pub fn handle_key_event(event: &NSEvent) -> bool {
                     );
                     app.update_shortcut_title();
                     app.finish_hotkey_recording();
-                    app.hide();
                 }
                 Err(error) => show_error(&error),
             }
@@ -1336,7 +1370,6 @@ struct StatusControls {
     status: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
     pause: Retained<NSMenuItem>,
-    auto_paste: Retained<NSMenuItem>,
     plain_paste: Retained<NSMenuItem>,
     login: Retained<NSMenuItem>,
     shortcut: Retained<NSMenuItem>,
@@ -1346,7 +1379,7 @@ fn make_status_menu(mtm: MainThreadMarker, delegate: &AppDelegate) -> StatusCont
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
     if let Some(button) = status.button(mtm) {
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str("scissors"),
+            &NSString::from_str("clipboard"),
             Some(&NSString::from_str("Pasteboard")),
         );
         button.setImage(image.as_deref());
@@ -1363,6 +1396,7 @@ fn make_status_menu(mtm: MainThreadMarker, delegate: &AppDelegate) -> StatusCont
         .setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
     menu.addItem(&clear);
     let shortcut = menu_item(mtm, "快捷键", "keyboard", sel!(recordHotkey:), delegate);
+    menu.addItem(&shortcut);
     let preferences = menu_item(mtm, "设置…", "gearshape", sel!(openPreferences:), delegate);
     preferences.setKeyEquivalent(&NSString::from_str(","));
     menu.addItem(&preferences);
@@ -1378,13 +1412,6 @@ fn make_status_menu(mtm: MainThreadMarker, delegate: &AppDelegate) -> StatusCont
         "暂停记录",
         "pause.circle",
         sel!(togglePause:),
-        delegate,
-    );
-    let auto_paste = menu_item(
-        mtm,
-        "选择后自动粘贴",
-        "arrow.down.to.line",
-        sel!(toggleAutoPaste:),
         delegate,
     );
     let plain_paste = menu_item(
@@ -1409,7 +1436,6 @@ fn make_status_menu(mtm: MainThreadMarker, delegate: &AppDelegate) -> StatusCont
         status,
         menu,
         pause,
-        auto_paste,
         plain_paste,
         login,
         shortcut,
@@ -1463,6 +1489,14 @@ pub fn activate_application(application: &NSApplication) {
 }
 
 fn simulate_paste() {
+    if !is_process_trusted() {
+        request_accessibility_permission();
+        show_error(
+            "自动粘贴需要辅助功能权限。请在系统设置中允许 Pasteboard，然后重新选择历史条目。",
+        );
+        open_accessibility_settings();
+        return;
+    }
     let Some(down) = CGEvent::new_keyboard_event(None, 9, true) else {
         return;
     };
@@ -1471,8 +1505,8 @@ fn simulate_paste() {
     };
     CGEvent::set_flags(Some(&down), CGEventFlags::MaskCommand);
     CGEvent::set_flags(Some(&up), CGEventFlags::MaskCommand);
-    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&down));
-    CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&up));
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&down));
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&up));
 }
 
 fn is_process_trusted() -> bool {
@@ -1480,6 +1514,20 @@ fn is_process_trusted() -> bool {
         fn AXIsProcessTrusted() -> bool;
     }
     unsafe { AXIsProcessTrusted() }
+}
+
+fn request_accessibility_permission() {
+    unsafe extern "C" {
+        fn AXIsProcessTrustedWithOptions(
+            options: Option<&CFDictionary<CFString, CFBoolean>>,
+        ) -> bool;
+    }
+    let prompt = CFString::from_str("AXTrustedCheckOptionPrompt");
+    let enabled = unsafe { kCFBooleanTrue }.expect("CFBoolean true 可用");
+    let options = CFDictionary::from_slices(&[&*prompt], &[enabled]);
+    unsafe {
+        AXIsProcessTrustedWithOptions(Some(&*options));
+    }
 }
 
 fn open_accessibility_settings() {
@@ -1543,18 +1591,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maccy_modifier_rules_cover_copy_paste_and_plain_paste() {
-        assert_eq!(item_action(0, false, false), ItemAction::Copy);
-        assert_eq!(item_action(MOD_OPTION, false, false), ItemAction::Paste);
+    fn default_hotkey_is_command_shift_v() {
+        assert_eq!(DEFAULT_KEY_CODE, 9);
+        assert_eq!(DEFAULT_MODIFIERS, CMD_KEY | SHIFT_KEY);
+        assert!(display_shortcut(DEFAULT_KEY_CODE, DEFAULT_MODIFIERS).ends_with('V'));
+    }
+
+    #[test]
+    fn selection_always_pastes_and_modifier_rules_cover_copy_and_plain_paste() {
+        assert_eq!(item_action(0, false), ItemAction::Paste);
+        assert_eq!(item_action(0, true), ItemAction::PastePlain);
+        assert_eq!(item_action(MOD_COMMAND, false), ItemAction::Paste);
+        assert_eq!(item_action(MOD_OPTION, false), ItemAction::Copy);
+        assert_eq!(item_action(MOD_OPTION, true), ItemAction::Copy);
         assert_eq!(
-            item_action(MOD_OPTION | MOD_SHIFT, false, false),
+            item_action(MOD_OPTION | MOD_SHIFT, false),
             ItemAction::PastePlain
         );
-        assert_eq!(item_action(MOD_OPTION, true, false), ItemAction::Copy);
+        assert_eq!(item_action(MOD_OPTION | MOD_SHIFT, true), ItemAction::Paste);
         assert_eq!(
-            item_action(MOD_COMMAND | MOD_SHIFT, true, false),
+            item_action(MOD_COMMAND | MOD_SHIFT, false),
             ItemAction::PastePlain
         );
-        assert_eq!(item_action(MOD_OPTION, true, true), ItemAction::Copy);
+        assert_eq!(
+            item_action(MOD_COMMAND | MOD_SHIFT, true),
+            ItemAction::Paste
+        );
     }
 }

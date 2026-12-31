@@ -152,6 +152,15 @@ impl Storage {
         self.checked_object_path(object)
     }
 
+    pub fn image_path(&self, entry: &Entry) -> Option<PathBuf> {
+        entry
+            .items
+            .iter()
+            .flat_map(|item| &item.representations)
+            .find(|representation| is_image_type(&representation.type_name))
+            .and_then(|representation| self.object_path(&representation.object).ok())
+    }
+
     fn checked_object_path(&self, object: &str) -> Result<PathBuf, String> {
         let path = Path::new(object);
         let stem = object
