@@ -52,7 +52,7 @@ pub struct App {
     highlighted_id: Option<String>,
     storage: Storage,
     clipboard: Clipboard,
-    hotkey: Hotkey,
+    hotkey: Option<Hotkey>,
     poll_timer: Option<Retained<NSTimer>>,
     _event_monitor: Option<Retained<AnyObject>>,
     _outside_monitor: Option<Retained<AnyObject>>,
@@ -324,12 +324,16 @@ fn initialize(delegate: &AppDelegate) {
     } else {
         saved_modifiers
     };
-    let hotkey = match Hotkey::new(key_code, modifiers, hotkey_event) {
-        Ok(hotkey) => hotkey,
+    let (hotkey, hotkey_error) = match Hotkey::new(key_code, modifiers, hotkey_event) {
+        Ok(hotkey) => (Some(hotkey), None),
         Err(error) => {
-            show_error(&error);
-            Hotkey::new(DEFAULT_KEY_CODE, DEFAULT_MODIFIERS, hotkey_event)
-                .expect("默认快捷键注册失败")
+            let shortcut = display_shortcut(key_code, modifiers);
+            (
+                None,
+                Some(format!(
+                    "快捷键 {shortcut} 已被占用或无法注册。应用会继续运行，你可以现在重新设置。\n\n{error}"
+                )),
+            )
         }
     };
     let window = MainWindow::new(mtm, delegate);
@@ -395,6 +399,9 @@ fn initialize(delegate: &AppDelegate) {
     }
     if std::env::args().any(|argument| argument == "--show") {
         DispatchQueue::main().exec_async(|| with_app(|app| app.show()));
+    }
+    if let Some(error) = hotkey_error {
+        show_hotkey_error(error);
     }
 }
 
@@ -1286,7 +1293,13 @@ pub fn handle_key_event(event: &NSEvent) -> bool {
             if hotkey_modifiers & (CMD_KEY | OPTION_KEY | CONTROL_KEY) == 0 {
                 return true;
             }
-            match app.hotkey.update(key_code, hotkey_modifiers) {
+            let result = if let Some(hotkey) = app.hotkey.as_mut() {
+                hotkey.update(key_code, hotkey_modifiers)
+            } else {
+                Hotkey::new(key_code, hotkey_modifiers, hotkey_event)
+                    .map(|hotkey| app.hotkey = Some(hotkey))
+            };
+            match result {
                 Ok(()) => {
                     app.key_code = key_code;
                     app.modifiers = hotkey_modifiers;
@@ -1302,7 +1315,13 @@ pub fn handle_key_event(event: &NSEvent) -> bool {
                     app.update_shortcut_title();
                     app.finish_hotkey_recording();
                 }
-                Err(error) => show_error(&error),
+                Err(error) => {
+                    app.finish_hotkey_recording();
+                    let shortcut = display_shortcut(key_code, hotkey_modifiers);
+                    show_hotkey_error(format!(
+                        "快捷键 {shortcut} 已被占用或无效，请尝试其他组合键。\n\n{error}"
+                    ));
+                }
             }
             return true;
         }
@@ -1637,6 +1656,22 @@ fn open_accessibility_settings() {
     if let Some(url) = url {
         NSWorkspace::sharedWorkspace().openURL(&url);
     }
+}
+
+fn show_hotkey_error(message: String) {
+    DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str("快捷键无法使用"));
+        alert.setInformativeText(&NSString::from_str(&message));
+        alert.addButtonWithTitle(&NSString::from_str("重新设置快捷键"));
+        alert.addButtonWithTitle(&NSString::from_str("稍后"));
+        if alert.runModal() == 1000 {
+            with_app(App::begin_hotkey_recording);
+        }
+    });
 }
 
 fn show_error(message: &str) {

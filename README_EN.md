@@ -4,11 +4,11 @@ English | [简体中文](README.md)
 
 Pasteboard for Mac is a native macOS clipboard manager built with Rust and AppKit. It features automatic paste, customizable global shortcuts, high-resolution image previews, pinned history, and local-only storage in a lightweight menu bar app without Electron or WebView.
 
-**Requirements:** macOS 13 or later · **Current version:** 1.0.1 · **License:** MIT
+**Requirements:** macOS 13 or later · **Current version:** 1.0.2 · **License:** MIT
 
 ## Download and Installation
 
-[Download Pasteboard 1.0.1 DMG](https://github.com/Henry1027666/Pasteboard-for-Mac/releases/download/v1.0.1/Pasteboard-1.0.1.dmg)
+[Download Pasteboard 1.0.2 DMG](https://github.com/Henry1027666/Pasteboard-for-Mac/releases/download/v1.0.2/Pasteboard-1.0.2.dmg)
 
 1. Open the DMG and drag **Pasteboard.app** to **Applications**.
 2. Launch the app. A clipboard icon will appear in the menu bar.
@@ -115,7 +115,7 @@ The build script creates an ad-hoc signed app at `target/Pasteboard.app`.
 ./scripts/build-dmg.sh
 ```
 
-The output is `target/Pasteboard-1.0.1.dmg`, containing the app and an Applications shortcut.
+The output is `target/Pasteboard-1.0.2.dmg`, containing the app and an Applications shortcut.
 
 ### Debugging
 

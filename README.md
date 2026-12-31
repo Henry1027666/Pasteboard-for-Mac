@@ -4,11 +4,11 @@
 
 一款原生 macOS 剪贴板历史工具。使用 Rust 与 AppKit 构建，支持自动粘贴、图片预览、置顶、可配置快捷键和本地历史存储，无 WebView 或 Electron。
 
-**系统要求：** macOS 13 或更高版本 · **当前版本：** 1.0.1 · **许可：** MIT
+**系统要求：** macOS 13 或更高版本 · **当前版本：** 1.0.2 · **许可：** MIT
 
 ## 下载与安装
 
-[下载 Pasteboard 1.0.1 DMG](https://github.com/Henry1027666/Pasteboard-for-Mac/releases/download/v1.0.1/Pasteboard-1.0.1.dmg)
+[下载 Pasteboard 1.0.2 DMG](https://github.com/Henry1027666/Pasteboard-for-Mac/releases/download/v1.0.2/Pasteboard-1.0.2.dmg)
 
 1. 打开 DMG，将 **Pasteboard.app** 拖入 **Applications**。
 2. 启动应用，菜单栏会出现剪切板图标。
@@ -115,7 +115,7 @@ open target/Pasteboard.app
 ./scripts/build-dmg.sh
 ```
 
-输出文件为 `target/Pasteboard-1.0.1.dmg`，包含应用和 Applications 快捷方式。
+输出文件为 `target/Pasteboard-1.0.2.dmg`，包含应用和 Applications 快捷方式。
 
 ### 调试
 
