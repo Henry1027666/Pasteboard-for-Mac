@@ -1,5 +1,7 @@
 # Pasteboard for Mac
 
+[English](README_EN.md) | 简体中文
+
 一款原生 macOS 剪贴板历史工具。使用 Rust 与 AppKit 构建，支持自动粘贴、图片预览、置顶、可配置快捷键和本地历史存储，无 WebView 或 Electron。
 
 **系统要求：** macOS 13 或更高版本 · **当前版本：** 1.0.0 · **许可：** MIT
