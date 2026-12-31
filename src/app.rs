@@ -15,6 +15,8 @@ use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
 use objc2_foundation::*;
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -608,8 +610,20 @@ impl App {
     }
 
     fn toggle_login_item(&mut self) {
+        if launch_agent_enabled() {
+            if let Err(error) = disable_launch_agent() {
+                show_error(&format!("关闭开机启动失败：{error}"));
+            }
+            self.refresh_menu_state();
+            return;
+        }
         let service = unsafe { SMAppService::mainAppService() };
-        let enabled = unsafe { service.status() } == SMAppServiceStatus::Enabled;
+        let status = unsafe { service.status() };
+        if status == SMAppServiceStatus::RequiresApproval {
+            show_login_item_approval();
+            return;
+        }
+        let enabled = status == SMAppServiceStatus::Enabled;
         let result = unsafe {
             if enabled {
                 service.unregisterAndReturnError()
@@ -618,10 +632,31 @@ impl App {
             }
         };
         if let Err(error) = result {
-            show_error(&format!(
-                "开机启动设置失败：{}",
-                error.localizedDescription()
-            ));
+            let status = unsafe { service.status() };
+            if status == SMAppServiceStatus::RequiresApproval {
+                show_login_item_approval();
+                return;
+            }
+            if !enabled {
+                match enable_launch_agent() {
+                    Ok(()) => {
+                        self.refresh_menu_state();
+                        return;
+                    }
+                    Err(fallback_error) => {
+                        show_error(&format!(
+                            "开机启动设置失败：{}；备用登录项也无法创建：{}",
+                            error.localizedDescription(),
+                            fallback_error
+                        ));
+                    }
+                }
+            } else {
+                show_error(&format!(
+                    "关闭开机启动失败：{}",
+                    error.localizedDescription()
+                ));
+            }
         }
         self.refresh_menu_state();
     }
@@ -637,8 +672,9 @@ impl App {
             }));
         self.plain_paste_item
             .setState(bool_state(self.remove_formatting));
-        let enabled =
-            unsafe { SMAppService::mainAppService().status() } == SMAppServiceStatus::Enabled;
+        let enabled = unsafe { SMAppService::mainAppService().status() }
+            == SMAppServiceStatus::Enabled
+            || launch_agent_enabled();
         self.login_item.setState(bool_state(enabled));
         if let Some(button) = &self.preference_pause {
             button.setState(bool_state(self.paused));
@@ -1528,6 +1564,70 @@ fn request_accessibility_permission() {
     unsafe {
         AXIsProcessTrustedWithOptions(Some(&*options));
     }
+}
+
+fn launch_agent_path() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or("无法定位用户目录")?;
+    Ok(PathBuf::from(home)
+        .join("Library")
+        .join("LaunchAgents")
+        .join("com.henry.pasteboard.plist"))
+}
+
+fn launch_agent_enabled() -> bool {
+    launch_agent_path().is_ok_and(|path| path.is_file())
+}
+
+fn enable_launch_agent() -> Result<(), String> {
+    let executable =
+        std::env::current_exe().map_err(|error| format!("无法定位应用可执行文件：{error}"))?;
+    let path = launch_agent_path()?;
+    let parent = path.parent().ok_or("无法定位登录项目录")?;
+    fs::create_dir_all(parent).map_err(|error| format!("无法创建登录项目录：{error}"))?;
+    fs::write(&path, launch_agent_plist(&executable))
+        .map_err(|error| format!("无法写入登录项：{error}"))
+}
+
+fn disable_launch_agent() -> Result<(), String> {
+    let path = launch_agent_path()?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法移除登录项：{error}")),
+    }
+}
+
+fn launch_agent_plist(executable: &Path) -> String {
+    let executable = executable
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+             <key>Label</key>\n\
+             <string>com.henry.pasteboard</string>\n\
+             <key>ProgramArguments</key>\n\
+             <array>\n\
+                 <string>{executable}</string>\n\
+             </array>\n\
+             <key>RunAtLoad</key>\n\
+             <true/>\n\
+             <key>ProcessType</key>\n\
+             <string>Interactive</string>\n\
+             <key>LimitLoadToSessionType</key>\n\
+             <string>Aqua</string>\n\
+         </dict>\n\
+         </plist>\n"
+    )
+}
+
+fn show_login_item_approval() {
+    show_error("开机启动正在等待系统批准。请在“系统设置 > 通用 > 登录项与扩展”中允许 Pasteboard。");
+    unsafe { SMAppService::openSystemSettingsLoginItems() };
 }
 
 fn open_accessibility_settings() {
